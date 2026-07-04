@@ -37,5 +37,30 @@ class AlphaVantageClient:
         except Exception as exc:
             return ProviderResponse(provider="alpha_vantage", data={}, source_url=self.base_url, error=str(exc))
 
+    async def symbol_search(self, keywords: str) -> ProviderResponse:
+        if not self.settings.alpha_vantage_api_key:
+            return ProviderResponse(
+                provider="alpha_vantage",
+                data={},
+                source_url=self.base_url,
+                error="ALPHA_VANTAGE_API_KEY is not configured.",
+            )
+        params: Dict[str, Any] = {
+            "function": "SYMBOL_SEARCH",
+            "keywords": keywords,
+            "apikey": self.settings.alpha_vantage_api_key,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=self.settings.provider_timeout_seconds) as client:
+                response = await client.get(self.base_url, params=params)
+                response.raise_for_status()
+                return ProviderResponse(
+                    provider="alpha_vantage",
+                    data=response.json(),
+                    source_url=self.base_url,
+                )
+        except Exception as exc:
+            return ProviderResponse(provider="alpha_vantage", data={}, source_url=self.base_url, error=str(exc))
+
 
 alpha_vantage_client = AlphaVantageClient()

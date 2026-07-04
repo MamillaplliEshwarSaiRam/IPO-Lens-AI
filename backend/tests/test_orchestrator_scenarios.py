@@ -156,7 +156,7 @@ def test_extract_full_text_hits_from_efts_payload() -> None:
 
 
 @pytest.mark.asyncio
-async def test_identity_resolution_prefers_sec_company_search_before_ticker_mapping(monkeypatch) -> None:
+async def test_identity_resolution_uses_sec_company_search_after_symbol_resolution_fails(monkeypatch) -> None:
     calls = []
 
     async def fake_company_search(company_name: str) -> ProviderResponse:
@@ -175,8 +175,17 @@ async def test_identity_resolution_prefers_sec_company_search_before_ticker_mapp
             source_url="https://www.sec.gov/files/company_tickers.json",
         )
 
+    async def fake_alpha_symbol_search(company_name: str) -> ProviderResponse:
+        calls.append("alpha_symbol_search")
+        return ProviderResponse(
+            provider="alpha_vantage",
+            data={"bestMatches": []},
+            source_url="https://www.alphavantage.co/query",
+        )
+
     monkeypatch.setattr("app.agents.orchestrator.sec_edgar_client.company_search", fake_company_search)
     monkeypatch.setattr("app.agents.orchestrator.sec_edgar_client.find_cik", fake_find_cik)
+    monkeypatch.setattr("app.agents.orchestrator.alpha_vantage_client.symbol_search", fake_alpha_symbol_search)
 
     events = []
 
@@ -200,10 +209,90 @@ async def test_identity_resolution_prefers_sec_company_search_before_ticker_mapp
         tool_calls,
     )
 
-    assert calls == ["company_search", "find_cik"]
+    assert calls == ["find_cik", "alpha_symbol_search", "company_search"]
     assert context["cik"] == "0001234567"
     assert context["ticker"] is None
     assert context["ticker_status"] == "unavailable"
     assert context["ipo_status"] == "confidential_or_unavailable"
     assert context["identity_output"]["claims"]
     assert any(event[0] == "Identity Resolution Agent" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_identity_resolution_marks_google_as_public_when_ticker_mapping_resolves_alphabet(
+    monkeypatch,
+) -> None:
+    async def fake_company_search(company_name: str) -> ProviderResponse:
+        pytest.fail("SEC company search should not run after ticker confirmation succeeds")
+        return ProviderResponse(
+            provider="sec_edgar",
+            data={"results": []},
+            source_url="https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany",
+        )
+
+    async def fake_find_cik(company_name: str) -> ProviderResponse:
+        assert company_name == "Google"
+        return ProviderResponse(
+            provider="sec_edgar",
+            data={"cik": None, "ticker": None, "title": None},
+            source_url="https://www.sec.gov/files/company_tickers.json",
+        )
+
+    async def fake_alpha_symbol_search(company_name: str) -> ProviderResponse:
+        assert company_name == "Google"
+        return ProviderResponse(
+            provider="alpha_vantage",
+            data={
+                "bestMatches": [
+                    {
+                        "1. symbol": "GOOGL",
+                        "2. name": "Alphabet Inc Class A",
+                        "3. type": "Equity",
+                        "4. region": "United States",
+                        "9. matchScore": "0.92",
+                    }
+                ]
+            },
+            source_url="https://www.alphavantage.co/query",
+        )
+
+    async def fake_lookup_ticker(symbol: str) -> ProviderResponse:
+        assert symbol == "GOOGL"
+        return ProviderResponse(
+            provider="sec_edgar",
+            data={"cik": "0001652044", "ticker": "GOOGL", "title": "Alphabet Inc."},
+            source_url="https://www.sec.gov/files/company_tickers.json",
+        )
+
+    monkeypatch.setattr("app.agents.orchestrator.sec_edgar_client.company_search", fake_company_search)
+    monkeypatch.setattr("app.agents.orchestrator.sec_edgar_client.find_cik", fake_find_cik)
+    monkeypatch.setattr("app.agents.orchestrator.alpha_vantage_client.symbol_search", fake_alpha_symbol_search)
+    monkeypatch.setattr("app.agents.orchestrator.sec_edgar_client.lookup_ticker", fake_lookup_ticker)
+
+    events = []
+
+    async def publish(
+        agent_name: str,
+        status: AgentStatus,
+        summary: str,
+        metadata: Dict[str, object] | None = None,
+    ):
+        events.append((agent_name, status, summary, metadata))
+
+    sources: list[SourceDraft] = []
+    tool_calls: list[ToolCallDraft] = []
+    agent_runs = []
+
+    context = await ResearchOrchestrator()._resolve_live_identity(
+        "Google",
+        sources,
+        publish,
+        agent_runs,
+        tool_calls,
+    )
+
+    assert context["company"]["name"] == "Alphabet Inc."
+    assert context["company"]["is_public"] is True
+    assert context["ticker"] == "GOOGL"
+    assert context["ipo_status"] == "public"
+    assert any("Alphabet Inc." in claim["text"] for claim in context["identity_output"]["claims"])

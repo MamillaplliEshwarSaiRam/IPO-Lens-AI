@@ -4,6 +4,13 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from app.agents.conflicts import conflicting_claims, detect_conflicts
+from app.agents.identity import (
+    SymbolCandidate,
+    alpha_vantage_symbol_candidates,
+    best_company_search_match,
+    decide_identity,
+    select_symbol_candidate,
+)
 from app.agents.scoring import calculate_ipo_score, confidence_from_score_and_claims
 from app.agents.state import AgentRunDraft, ClaimDraft, SourceDraft, ToolCallDraft, WorkflowResult
 from app.agents.tool_registry import allowed_tools_for_agent, is_tool_allowed
@@ -405,36 +412,9 @@ class ResearchOrchestrator:
         await publish(
             "Identity Resolution Agent",
             AgentStatus.RUNNING,
-            "Resolving company identity from SEC company search before ticker mapping.",
+            "Resolving company identity from cached SEC ticker mapping and one symbol-search fallback.",
             {"allowed_tools": self._allowed_tool_metadata("Identity Resolution Agent")},
         )
-
-        search_response = await sec_edgar_client.company_search(company_name)
-        search_source_id = self._add_source(
-            sources,
-            search_response.source_url or "https://www.sec.gov/cgi-bin/browse-edgar",
-            "SEC EDGAR company-name search",
-            "U.S. Securities and Exchange Commission",
-            SourceType.SEC_FILING,
-            1.0,
-        )
-        self._record_tool_call(
-            tool_calls,
-            "Identity Resolution Agent",
-            "company_search",
-            search_response.provider,
-            f"Search SEC EDGAR companies for {company_name}",
-            "SEC company search returned results"
-            if search_response.data.get("results")
-            else "No SEC company search match",
-            start,
-            error=search_response.error,
-        )
-
-        search_results = search_response.data.get("results", [])
-        best_search_match = self._best_company_search_match(company_name, search_results)
-        search_cik = best_search_match.get("cik") if best_search_match else None
-        search_title = best_search_match.get("title") if best_search_match else None
 
         ticker_start = datetime.now(timezone.utc)
         ticker_response = await sec_edgar_client.find_cik(company_name)
@@ -457,34 +437,103 @@ class ResearchOrchestrator:
             else "No ticker mapping candidate",
             ticker_start,
             error=ticker_response.error,
+            cache_hit=ticker_response.cache_hit,
         )
 
-        ticker_cik = ticker_response.data.get("cik")
-        ticker = ticker_response.data.get("ticker")
-        ticker_title = ticker_response.data.get("title")
-        cik = search_cik or ticker_cik
-        title = search_title or ticker_title or company_name
-        ticker_is_confirmed = bool(ticker and ticker_cik and (not search_cik or ticker_cik == search_cik))
-        ticker_status = "confirmed" if ticker_is_confirmed else "unavailable"
-        if ticker_is_confirmed:
-            ipo_status = "public"
-        elif cik:
-            ipo_status = "confidential_or_unavailable"
-        else:
-            ipo_status = "no_public_filing_found"
+        best_search_match = None
+        search_response_error = None
+        search_source_id = None
+        provider_symbol_candidate: Optional[SymbolCandidate] = None
+        exact_ticker_data: Optional[Dict[str, Any]] = None
+
+        decision = decide_identity(company_name, None, ticker_response.data)
+        if not decision.is_public:
+            provider_symbol_candidate = await self._resolve_public_market_symbol(
+                company_name,
+                sources,
+                tool_calls,
+            )
+            if provider_symbol_candidate:
+                exact_ticker_start = datetime.now(timezone.utc)
+                exact_ticker_response = await sec_edgar_client.lookup_ticker(provider_symbol_candidate.ticker)
+                ticker_source_id = self._add_source(
+                    sources,
+                    exact_ticker_response.source_url or "https://www.sec.gov/files/company_tickers.json",
+                    "SEC company tickers mapping",
+                    "U.S. Securities and Exchange Commission",
+                    SourceType.SEC_FILING,
+                    0.95,
+                )
+                self._record_tool_call(
+                    tool_calls,
+                    "Identity Resolution Agent",
+                    "company_tickers_mapping",
+                    exact_ticker_response.provider,
+                    f"Confirm SEC ticker mapping for {provider_symbol_candidate.ticker}",
+                    "Exact SEC ticker mapping returned a candidate"
+                    if exact_ticker_response.data.get("cik")
+                    else "No exact SEC ticker match",
+                    exact_ticker_start,
+                    error=exact_ticker_response.error,
+                    cache_hit=exact_ticker_response.cache_hit,
+                )
+                exact_ticker_data = exact_ticker_response.data
+                ticker_response = exact_ticker_response
+
+        decision = decide_identity(company_name, None, ticker_response.data, exact_ticker_data)
+        if not decision.is_public:
+            search_start = datetime.now(timezone.utc)
+            search_response = await sec_edgar_client.company_search(company_name)
+            search_response_error = search_response.error
+            search_source_id = self._add_source(
+                sources,
+                search_response.source_url or "https://www.sec.gov/cgi-bin/browse-edgar",
+                "SEC EDGAR company-name search",
+                "U.S. Securities and Exchange Commission",
+                SourceType.SEC_FILING,
+                1.0,
+            )
+            self._record_tool_call(
+                tool_calls,
+                "Identity Resolution Agent",
+                "company_search",
+                search_response.provider,
+                f"Search SEC EDGAR companies for {company_name}",
+                "SEC company search returned results"
+                if search_response.data.get("results")
+                else "No SEC company search match",
+                search_start,
+                error=search_response.error,
+            )
+
+            search_results = search_response.data.get("results", [])
+            best_search_match = self._best_company_search_match(company_name, search_results)
+
+        decision = decide_identity(
+            company_name,
+            best_search_match,
+            ticker_response.data,
+            exact_ticker_data,
+        )
+        cik = decision.cik
+        title = decision.title
+        ticker = decision.ticker
+        ticker_is_confirmed = decision.is_public
+        ticker_status = decision.ticker_status
+        ipo_status = decision.ipo_status
 
         claims: List[Dict[str, Any]] = []
-        if search_cik:
+        if best_search_match:
             claims.append(
                 {
-                    "text": f"SEC EDGAR company search matched {company_name} to {title} with CIK {search_cik}.",
+                    "text": f"SEC EDGAR company search matched {company_name} to {best_search_match.get('title') or title} with CIK {best_search_match.get('cik')}.",
                     "category": ClaimCategory.COMPANY_PROFILE,
                     "source_ids": [search_source_id],
-                    "value": search_cik,
+                    "value": best_search_match.get("cik"),
                     "date_context": "Current SEC EDGAR company search",
                 }
             )
-        else:
+        elif search_source_id:
             claims.append(
                 {
                     "text": f"No SEC EDGAR company-search CIK was found for {company_name}.",
@@ -492,6 +541,20 @@ class ResearchOrchestrator:
                     "source_ids": [search_source_id],
                     "value": "Not publicly available",
                     "date_context": "Current SEC EDGAR company search",
+                }
+            )
+
+        if provider_symbol_candidate:
+            claims.append(
+                {
+                    "text": (
+                        f"{provider_symbol_candidate.provider_label} symbol search suggested ticker "
+                        f"{provider_symbol_candidate.ticker} for {company_name}."
+                    ),
+                    "category": ClaimCategory.COMPANY_PROFILE,
+                    "source_ids": [provider_symbol_candidate.source_id],
+                    "value": provider_symbol_candidate.ticker,
+                    "date_context": provider_symbol_candidate.date_context,
                 }
             )
 
@@ -520,7 +583,7 @@ class ResearchOrchestrator:
             {
                 "text": f"{company_name} IPO identity status is {ipo_status}; ticker status is {ticker_status}.",
                 "category": ClaimCategory.IPO_READINESS,
-                "source_ids": [search_source_id, ticker_source_id],
+                "source_ids": [source_id for source_id in [search_source_id, ticker_source_id] if source_id],
                 "value": ipo_status,
                 "date_context": "Identity resolution stage",
             }
@@ -538,7 +601,7 @@ class ResearchOrchestrator:
                     f"Resolved CIK={cik or 'unavailable'}, ticker={ticker or 'unavailable'}, "
                     f"ipo_status={ipo_status}."
                 ),
-                error_message=search_response.error or ticker_response.error,
+                error_message=search_response_error or ticker_response.error,
                 token_estimate=120,
                 cost_estimate=0.0001,
             )
@@ -556,7 +619,7 @@ class ResearchOrchestrator:
                 "ticker_status": ticker_status,
                 "ipo_status": ipo_status,
                 "claim_count": len(claims),
-                "degraded": bool(search_response.error or ticker_response.error),
+                "degraded": bool(search_response_error or ticker_response.error),
             },
         )
 
@@ -570,7 +633,7 @@ class ResearchOrchestrator:
                 "cik": cik,
                 "description": None,
             },
-            "sec_lookup_source_id": search_source_id,
+            "sec_lookup_source_id": ticker_source_id,
             "sec_company_search_source_id": search_source_id,
             "sec_ticker_source_id": ticker_source_id,
             "ticker": ticker if ticker_is_confirmed else None,
@@ -1143,6 +1206,41 @@ class ResearchOrchestrator:
         cache[cache_key] = (source_id, data)
         return source_id, data
 
+    async def _resolve_public_market_symbol(
+        self,
+        company_name: str,
+        sources: List[SourceDraft],
+        tool_calls: List[ToolCallDraft],
+    ) -> Optional[SymbolCandidate]:
+        alpha_start = datetime.now(timezone.utc)
+        alpha_response = await alpha_vantage_client.symbol_search(company_name)
+        alpha_source_id = self._add_source(
+            sources,
+            alpha_response.source_url or "https://www.alphavantage.co/query?function=SYMBOL_SEARCH",
+            f"Alpha Vantage symbol search for {company_name}",
+            "Alpha Vantage",
+            SourceType.ANALYST_REPORT,
+            0.62,
+        )
+        self._record_tool_call(
+            tool_calls,
+            "Identity Resolution Agent",
+            "symbol_search",
+            alpha_response.provider,
+            f"Search Alpha Vantage symbols for {company_name}",
+            "Alpha Vantage symbol candidates fetched"
+            if alpha_response.data.get("bestMatches")
+            else "No Alpha Vantage symbol candidates",
+            alpha_start,
+            error=alpha_response.error,
+        )
+        candidates = alpha_vantage_symbol_candidates(
+            company_name,
+            alpha_response.data.get("bestMatches", []),
+            alpha_source_id,
+        )
+        return select_symbol_candidate(candidates)
+
     async def _news_search(
         self,
         agent_name: str,
@@ -1293,14 +1391,7 @@ class ResearchOrchestrator:
         company_name: str,
         results: List[Dict[str, Any]],
     ) -> Optional[Dict[str, Any]]:
-        if not results:
-            return None
-        needle = company_name.lower()
-        for result in results:
-            title = str(result.get("title") or "").lower()
-            if needle in title:
-                return result
-        return results[0]
+        return best_company_search_match(company_name, results)
 
     def _latest_form(self, recent: Dict[str, Any], form: str) -> Optional[Dict[str, Any]]:
         forms = recent.get("form", [])

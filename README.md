@@ -106,7 +106,7 @@ Examples:
 
 Independent data-gathering agents run concurrently. Evidence reasoning stages run sequentially because claim extraction, verification, conflict detection, and scoring depend on prior output.
 
-Identity resolution runs before parallel data gathering. It searches SEC EDGAR by company name first, then checks SEC ticker mapping as a secondary signal. This avoids treating `company_tickers.json` as the source of truth for IPO candidates that may have filed an S-1/F-1 but not yet started trading, or that may have no public filing at all.
+Identity resolution runs before parallel data gathering. It first checks the cached SEC `company_tickers.json` mapping for direct ticker or issuer-name matches. If that does not resolve a public-market identity, it uses Alpha Vantage symbol search as a single fallback hint and confirms any ticker against the SEC ticker mapping. SEC EDGAR company-name search runs only after public ticker resolution fails, so private IPO candidates and companies with public filings can still be discovered without misclassifying traded companies as private.
 
 Hard limits:
 
@@ -137,7 +137,7 @@ The backend exposes an explicit agent-to-tool registry at `GET /api/agents/tools
 
 Current policy:
 
-- Identity Resolution Agent: SEC EDGAR company search, SEC ticker mapping.
+- Identity Resolution Agent: SEC ticker mapping, Alpha Vantage symbol search, SEC EDGAR company search fallback.
 - Company Profile Agent: Finnhub company profile, Alpha Vantage company overview.
 - SEC Filing Agent: SEC EFTS full-text search for S-1/F-1 discovery, SEC submissions.
 - Financial Signals Agent: SEC company facts, Alpha Vantage company overview.
